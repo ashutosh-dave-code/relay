@@ -1,0 +1,36 @@
+# Delivery engine
+
+Campaign runtime for [R07–R12](./Requirements.md). REST and SSE share the campaign progress snapshot; the operator list reports indexed per-organisation metrics. The simulator does not perform real external deliveries.
+
+## Durable work and fairness
+
+A launch pins the template body/version and moves Draft to Scheduled or Running. A short Redis lease coordinates maintenance across replicas; losing that hint can cause redundant work but cannot advance the Mongo cursor twice. Each transaction writes up to 250 targets and advances the campaign cursor together. Maintenance ticks faster while fan-out is productive. Only sealed campaigns dispatch. Targeting matches any selected tag; missing placeholders or opted-out contacts become skipped rows. The unique tenant/campaign/contact key and deterministic logical message key make materialization repeat-safe.
+
+MongoDB is the delivery queue of record: pending rows hold `nextAttemptAt`, `attemptsUsed`, a lease token, and an expiry. Each of eight bounded dispatch slots per worker leases at most one row via an atomic sorted claim. There is no per-message Redis backlog to lose or to file ahead of another tenant's work. The shared Redis cursor rotates across eligible organisations and staggers claims per lane to avoid a rush of unadmitted requests competing for the same lock. Every fourth tenant turn first looks for a due retry and falls back to ordinary ready work. Losing these Redis hints does not lose Mongo leases or retry dates.
+
+## Limits, control and acceptance
+
+The provider ingress window continues to allow 50 send requests across all callers. Separate Redis Lua windows admit managed attempts at 10/s Starter or 30/s Growth, using Redis server time. Global ingress is checked first and includes replays; a denied plan check can still consume a global slot. The plan window publishes a dispatch cooldown as soon as it fills, not after an extra denied request. Redis admission fails closed on connection errors. Short per-organisation Redis serialization reduces Mongo write contention, but a lost or expired Redis lock is never authority to deliver.
+
+On a managed send, the worker registers an HTTP key specific to its lease along with the stable message key, immutable tenant/campaign/contact IDs, and exact payload digest before HTTP. Only the active lease can start an attempt. The provider submits one MongoDB 8 command inside a majority transaction: the first-result compare-and-set, four conditional writes (message, sealed running campaign, organisation and opted-in contact), and any acceptance receipt. A missed condition rolls back the entire transaction. These writes conflict with pause/cancel or consent changes; whichever commits first decides. The recipient must still match the pinned address. No outbound HTTP or simulated delay runs inside that transaction.
+
+Campaign pause closes admission; resume makes due work eligible again. Operator pause closes the entire organisation without modifying campaign states. Cancellation closes admission immediately and maintenance settles pending rows as skips. Opt-out suppresses future acceptance, but no control can undo an already committed receipt. Admission checks occur before the first simulated delivery, not before its HTTP reply.
+
+## Retries and recovery
+
+A worker durably reserves one of five attempts before any network call. Equal jitter samples the upper half of exponential ceilings (300 ms, 600 ms, 1.2 s, 2.4 s, 4.8 s for the five reservations, capped at 8 s by the policy). A simulated rejection commits its sampled backoff relative to the decision, with at least 2 s for a simulated 429. The worker honors valid Retry-After durations or dates when releasing the lease. Confirmed pre-adjudication deferrals (plan/global limits, busy admission, or pause) refund the reservation; ambiguous failures do not. A timeout checks durable message state; a new lease can retry only a still-pending message after its stored deadline.
+
+Acceptance atomically marks the message sent and stores the receipt. An HTTP 200 from the trusted provider already proves the commit; only a lost or ambiguous response needs a separate majority read. With no acceptance, the eight-second lease can expire and a new worker can claim the same message with a new token and HTTP key. A stale request is rejected. Exhausted expired leases are marked failed only while still pending. A terminal campaign message cannot be accepted again, even after the 24-hour replay window. Redis-loss and Mongo primary failover are separate tests.
+
+## Accounting
+
+Progress is a replacement snapshot. One message aggregation produces the total and all five state buckets. Waiting retries and net charged reattempts are separate measurements, not additional states. Send rate is a trailing 10-second acceptance rate until termination, then zero with a separate final average. A sealed campaign completes only when no pending rows remain. Independent duplicate statistics still group accepted receipts by organisation/campaign/contact.
+
+API and worker processes log fixed-cardinality timing summaries every 30 seconds when there are samples: counts, total and maximum milliseconds for claim outcomes, admission wait, accept/reject transactions (including commit/retries), and worker HTTP time to response headers or timeout. Local waiters share the admission holder's completion instead of all polling Redis, while the Redis lock still serializes across API replicas. Neither lock grants permission to deliver; the Mongo fences do.
+
+## Submission evidence and trade-offs
+
+- Real isolated checks admitted exactly 10 Starter and 30 Growth permits out of 45 calls per plan across three clients, and 50 of 60 global provider calls across two APIs. Eighteen same-key requests produced one durable receipt; a delayed acceptance replayed after the caller timed out. The pre-deployment smoke observed a 2,532 ms delay before a managed retry.
+- The full workload and a separate 80-send deterministic drill each killed and restarted a worker. The full workload settled all 20,100 targets with zero duplicate pairs. The smaller fixture is regression evidence, not a repeat of the full workload.
+- Serializing per-organisation admission protects delivery fences but can lower throughput under contention. The optimized full run measured a 34.5 ms mean successful acceptance transaction in logged intervals and a 13.34/s final Growth average (21.5/s largest logged 10-second sample). Growth previously averaged 3.29/s in the completed historical full run. The final short benchmark did not improve its Growth average against the non-crash short baseline. A plan ceiling is not a guaranteed delivered rate; admission lock wait and simulated rejections remain measurable. See the [optimized verification](./progress.md#optimized-delivery-verification) and [historical full runs](./progress.md#existing-load-results--separate-from-current-images).
+- The 24-hour window now preserves the first simulated 200, 429 or 500, without a second receipt or another simulated delay. A distinct retry uses a new lease-scoped HTTP key without changing logical delivery identity. Ingress/plan admission denials are not cached: the global limit is still enforced ahead of all replays. Redis-loss and multi-member MongoDB failover still need drills.
